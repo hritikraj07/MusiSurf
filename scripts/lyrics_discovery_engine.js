@@ -27,6 +27,7 @@ const {
   transliterateTextToDevanagari,
   detectLyricsLanguage
 } = require('./lyrics_transliteration');
+const musixmatchProvider = require('../services/music/musixmatchProvider');
 
 // Persistent Database Paths
 const DATA_DIR = path.join(__dirname, '..', 'data');
@@ -105,7 +106,7 @@ class LyricsDiscoveryEngine {
    * Main Discovery Pipeline: Multi-Stage Waterfall with Strict Verification
    */
   async findLyrics(targetMeta) {
-    const { rawTitle, title, artist, album, duration, trackId } = targetMeta;
+    const { rawTitle, title, artist, album, duration, trackId, isrc, mbid } = targetMeta;
 
     const cleanTrack = cleanTrackTitle(title || rawTitle);
     const artistInfo = extractArtists(artist);
@@ -120,7 +121,9 @@ class LyricsDiscoveryEngine {
       album: album || '',
       duration: duration && duration > 0 ? duration : null,
       version: targetVersion,
-      trackId
+      trackId,
+      isrc: isrc || null,
+      mbid: mbid || null
     };
 
     const dbKey = this.buildTrackKey(cleanTrack, primaryArtist, targetVersion);
@@ -139,7 +142,6 @@ class LyricsDiscoveryEngine {
     // =========================================================================
     if (this.verifiedDb[dbKey]) {
       const entry = this.verifiedDb[dbKey];
-      // STRICT VERIFICATION: Verify that cached entry's artist matches targetMeta
       const score = computeLyricsMatchScore({
         title: entry.trackName,
         artist: entry.artistName,
@@ -149,7 +151,6 @@ class LyricsDiscoveryEngine {
         memoryCache.set(cacheKey, { data: entry, timestamp: Date.now() });
         return entry;
       } else {
-        // Discard invalid/mismatched cached entry
         delete this.verifiedDb[dbKey];
         this.saveVerifiedDb();
       }
@@ -164,7 +165,47 @@ class LyricsDiscoveryEngine {
     }
 
     // =========================================================================
-    // STAGE 3: Search Primary Synced Provider (LRCLIB)
+    // STAGE 3: Official Musixmatch API (when MUSIXMATCH_API_KEY is configured)
+    // =========================================================================
+    let mxmResult = null;
+    if (musixmatchProvider.isConfigured()) {
+      mxmResult = await musixmatchProvider.findLyrics(normMeta);
+      if (mxmResult && (mxmResult.isInstrumental || mxmResult.restricted)) {
+        const blockedRes = {
+          success: false,
+          verified: false,
+          lyricsAvailable: false,
+          isInstrumental: Boolean(mxmResult.isInstrumental),
+          restricted: Boolean(mxmResult.restricted),
+          provider: 'musixmatch',
+          reason: mxmResult.reason,
+          message: mxmResult.isInstrumental
+            ? 'This is an instrumental track with no lyrics.'
+            : 'Lyrics are unavailable due to licensing or territory restrictions.',
+          trackName: cleanTrack,
+          artistName: primaryArtist
+        };
+        memoryCache.set(cacheKey, { data: blockedRes, timestamp: Date.now() - (CACHE_TTL_MS - 300000) });
+        return blockedRes;
+      }
+      if (mxmResult && mxmResult.found && !mxmResult.isPartialPreview) {
+        const formatted = this.formatVerifiedLyrics({
+          trackName: mxmResult.trackName,
+          artistName: mxmResult.artistName,
+          albumName: mxmResult.albumName,
+          duration: mxmResult.duration,
+          syncedLyrics: mxmResult.syncedLyrics,
+          plainLyrics: mxmResult.plainLyrics
+        }, mxmResult.matchScore || 90, 'musixmatch', normMeta);
+        formatted.attribution = mxmResult.attribution;
+        // Cache only in memory for Musixmatch TOS compliance
+        memoryCache.set(cacheKey, { data: formatted, timestamp: Date.now() });
+        return formatted;
+      }
+    }
+
+    // =========================================================================
+    // STAGE 4: Search Open Synced Provider (LRCLIB)
     // =========================================================================
     const lrclibResult = await this.searchLrclib(normMeta);
     if (lrclibResult && lrclibResult.verified) {
@@ -172,19 +213,34 @@ class LyricsDiscoveryEngine {
     }
 
     // =========================================================================
-    // STAGE 4: Search JioSaavn Lyrics API (Bollywood, Indian, Punjabi, Regional)
+    // STAGE 5: Search JioSaavn Lyrics API (Bollywood, Indian, Punjabi, Regional)
     // =========================================================================
     const saavnResult = await this.searchJioSaavn(normMeta);
     if (saavnResult && saavnResult.verified) {
-      // Check if we can find matching synced LRC for this verified recording
       if (!saavnResult.syncedLyrics && lrclibResult && lrclibResult.candidateLrc) {
         saavnResult.syncedLyrics = lrclibResult.candidateLrc;
       }
       return this.storeVerifiedResult(dbKey, cacheKey, saavnResult);
     }
 
+    // If Musixmatch returned a valid preview snippet on non-commercial tier and full providers had none
+    if (mxmResult && mxmResult.found && (mxmResult.plainLyrics || mxmResult.syncedLyrics)) {
+      const formattedPreview = this.formatVerifiedLyrics({
+        trackName: mxmResult.trackName,
+        artistName: mxmResult.artistName,
+        albumName: mxmResult.albumName,
+        duration: mxmResult.duration,
+        syncedLyrics: mxmResult.syncedLyrics,
+        plainLyrics: mxmResult.plainLyrics
+      }, mxmResult.matchScore || 85, 'musixmatch', normMeta);
+      formattedPreview.isPartialPreview = Boolean(mxmResult.isPartialPreview);
+      formattedPreview.attribution = mxmResult.attribution;
+      memoryCache.set(cacheKey, { data: formattedPreview, timestamp: Date.now() });
+      return formattedPreview;
+    }
+
     // =========================================================================
-    // STAGE 5: Search Lyrics.ovh API (International / Western Plain Lyrics)
+    // STAGE 6: Search Lyrics.ovh API (International / Western Plain Lyrics)
     // =========================================================================
     const ovhResult = await this.searchLyricsOvh(normMeta);
     if (ovhResult && ovhResult.verified) {
@@ -192,7 +248,7 @@ class LyricsDiscoveryEngine {
     }
 
     // =========================================================================
-    // STAGE 6: Legitimate Internet Search Discovery Fallback
+    // STAGE 7: Legitimate Internet Search Discovery Fallback
     // =========================================================================
     const fallbackResult = await this.searchInternetFallback(normMeta);
     if (fallbackResult && fallbackResult.verified) {
@@ -200,15 +256,17 @@ class LyricsDiscoveryEngine {
     }
 
     // =========================================================================
-    // STAGE 7: All Supported Sources Exhausted -> Honest Unavailable Result
+    // STAGE 8: All Supported Sources Exhausted -> Honest Unavailable Result
     // =========================================================================
     const notFound = {
       success: false,
       verified: false,
+      lyricsAvailable: false,
+      providerError: mxmResult?.errorCode || null,
       message: "Lyrics aren't available for this track yet.",
       trackName: cleanTrack,
       artistName: primaryArtist,
-      checkedSources: ['verified_cache', 'lrclib_exact', 'lrclib_search', 'jiosaavn', 'lyrics_ovh', 'internet_discovery']
+      checkedSources: ['verified_cache', ...(musixmatchProvider.isConfigured() ? ['musixmatch'] : []), 'lrclib_exact', 'lrclib_search', 'jiosaavn', 'lyrics_ovh', 'internet_discovery']
     };
 
     // Cache negative result briefly (3 minutes) to avoid thrashing
@@ -516,10 +574,12 @@ class LyricsDiscoveryEngine {
     return {
       success: true,
       verified: true,
+      lyricsAvailable: true,
       matchScore,
       confidence: matchScore >= 85 ? 'high' : 'medium',
       trackName: candidate.trackName || targetMeta.title,
       artistName: candidate.artistName || targetMeta.artist,
+      albumName: candidate.albumName || targetMeta.album || null,
       syncedLyrics: synced,
       plainLyrics: plain,
       romanizedSyncedLyrics: romanizedSynced,

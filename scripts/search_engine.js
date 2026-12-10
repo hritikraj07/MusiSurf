@@ -9,6 +9,14 @@
 const fs = require('fs');
 const path = require('path');
 const { isMashupTrack } = require('./mashup_detector');
+const {
+  deduplicateAndMergeTracks,
+  areTracksIdentical,
+  extractVersionTag,
+  extractPrimaryArtist,
+  extractAllNormalizedArtists,
+  normalizeString
+} = require('./canonical_track');
 
 // In-Memory Caches
 const autocompleteCache = new Map();
@@ -390,20 +398,22 @@ function scoreTrackRelevance(track, rawQuery, matchedLyricsMap = new Map()) {
   const rawArtist = (track.artist || '').trim();
   const rawAlbum = (track.album || '').trim();
 
-  // Strip noise from title (e.g. " (From Film)", " (Official Video)")
+  // Strip noise descriptors while keeping alternate version context for version scoring
   const cleanTitle = rawTitle
-    .replace(/\s*[\(\[](From\s+.*|With\s+.*|Feat\.?\s+.*|Official\s*Audio|Official\s*Video|Full\s*Song|Original\s*Motion\s*Picture\s*Soundtrack|Soundtrack|Duet|Audio|Video|Lyrics|Remix|Lofi|Slowed|Reverb)[\)\]]/gi, '')
-    .replace(/\s*-\s*(From\s+.*|Original\s*Motion\s*Picture\s*Soundtrack|Soundtrack|Full\s*Song)/gi, '')
+    .replace(/\s*[\(\[](From\s+.*|With\s+.*|Feat\.?\s+.*|Official\s*Audio|Official\s*Video|Full\s*Song|Original\s*Motion\s*Picture\s*Soundtrack|Soundtrack|Duet|Audio|Video|Lyrics|Remix|Lofi|Slowed|Reverb|Acoustic|Unplugged|Live|Instrumental|Extended|Radio\s*Edit)[\)\]]/gi, '')
+    .replace(/\s*-\s*(From\s+.*|Original\s*Motion\s*Picture\s*Soundtrack|Soundtrack|Full\s*Song|Single)/gi, '')
     .trim();
 
   const normTitle = normalizeSearchText(rawTitle);
   const normCleanTitle = normalizeSearchText(cleanTitle);
   const normArtist = normalizeSearchText(rawArtist);
   const normAlbum = normalizeSearchText(rawAlbum);
+  const primaryArtistNorm = normalizeSearchText(extractPrimaryArtist(rawArtist));
 
   const queryVariants = expandQueryVariants(rawQuery);
-  const primaryNormQ = normalizeSearchText(rawQuery);
-  const qWords = primaryNormQ.split(/\s+/).filter(Boolean);
+  const requestedVersion = extractVersionTag(rawQuery);
+  const trackVersion = extractVersionTag(rawTitle);
+  const wantsAlternate = requestedVersion !== 'standard';
 
   let bestScore = 0;
 
@@ -412,47 +422,65 @@ function scoreTrackRelevance(track, rawQuery, matchedLyricsMap = new Map()) {
     let score = 0;
     const words = q.split(/\s+/).filter(Boolean);
 
-    // 1. EXACT TITLE MATCH (Rank 1: +100,000)
-    if (normCleanTitle === q || normTitle === q) {
-      score += 100000;
+    const exactTitleMatch = (normCleanTitle === q || normTitle === q);
+    const artistTokensInQuery = primaryArtistNorm ? primaryArtistNorm.split(/\s+/).filter(Boolean) : [];
+    const queryContainsArtist = artistTokensInQuery.length > 0 && artistTokensInQuery.every(t => q.includes(t));
+    const titleWithoutArtist = queryContainsArtist
+      ? q.replace(new RegExp(`\\b${artistTokensInQuery.join('\\s+')}\\b`, 'i'), '').replace(/\s+/g, ' ').trim()
+      : q;
+
+    // 1. EXACT TITLE & EXACT ARTIST MATCH (+140,000)
+    if (queryContainsArtist && titleWithoutArtist && (normCleanTitle === titleWithoutArtist || normTitle === titleWithoutArtist)) {
+      score += 140000;
     }
-    // 2. TITLE PREFIX MATCH (Rank 2: +80,000)
+    // 2. EXACT TITLE MATCH (+105,000, +15k if query artist or featured artist matches)
+    else if (exactTitleMatch) {
+      score += 105000;
+    }
+    // 3. TITLE PREFIX MATCH (+80,000)
     else if (normCleanTitle.startsWith(q) || normTitle.startsWith(q)) {
       score += 80000;
     }
-    // 3. PRIMARY ARTIST EXACT MATCH (Rank 3: +70,000)
-    else if (normArtist === q) {
+    // 4. PRIMARY ARTIST EXACT MATCH (+70,000)
+    else if (normArtist === q || primaryArtistNorm === q) {
       score += 70000;
     }
-    // 4. TITLE + ARTIST COMBINED MATCH (Rank 4: +65,000)
+    // 5. TITLE + ARTIST COMBINED MATCH (+68,000)
     else if (words.length >= 2 && (
       (normCleanTitle.includes(words[0]) && normArtist.includes(words[words.length - 1])) ||
-      (normArtist.includes(words[0]) && normCleanTitle.includes(words[words.length - 1]))
+      (normArtist.includes(words[0]) && normCleanTitle.includes(words[words.length - 1])) ||
+      (titleWithoutArtist && normCleanTitle.includes(titleWithoutArtist) && queryContainsArtist)
     )) {
-      score += 65000;
+      score += 68000;
     }
-    // 5 & 6. LYRICS MATCHES (Rank 5 & 6: +55,000 / +45,000)
+    // 6. LYRICS MATCHES (+55,000 / +45,000)
     else if (matchedLyricsMap.has(track.id) || track.isLyricsMatch) {
       const isExact = (track.matchedLine || '').toLowerCase().includes(q);
       score += isExact ? 55000 : 45000;
     }
-    // 7. TITLE CONTAINS ALL WORDS (Rank 7: +40,000)
+    // 7. TITLE CONTAINS ALL WORDS (+42,000)
     else if (words.every(w => normCleanTitle.includes(w) || normTitle.includes(w))) {
-      score += 40000;
+      score += 42000;
     }
-    // 8. ARTIST CONTAINS QUERY WORDS (Rank 8: +30,000)
+    // 8. ARTIST CONTAINS QUERY WORDS (+30,000)
     else if (words.every(w => normArtist.includes(w))) {
       score += 30000;
     }
-    // 9. ALBUM MATCH (Rank 9: +20,000)
+    // 9. ALBUM MATCH (+20,000)
     else if (normAlbum && normAlbum.includes(q)) {
       score += 20000;
     }
-    // Partial word intersection
+    // 10. PARTIAL WORD / MINOR SPELLING MISTAKE MATCH (Levenshtein tolerance)
     else {
       const matched = words.filter(w => normCleanTitle.includes(w) || normTitle.includes(w) || normArtist.includes(w));
       if (matched.length > 0) {
         score += (matched.length / words.length) * 15000;
+      } else if (q.length >= 4 && normCleanTitle.length >= 4) {
+        const dist = levenshteinDistance(q, normCleanTitle);
+        const maxLen = Math.max(q.length, normCleanTitle.length);
+        if (dist <= 2 || (maxLen >= 6 && dist / maxLen <= 0.25)) {
+          score += 52000 - dist * 5000;
+        }
       }
     }
 
@@ -464,6 +492,19 @@ function scoreTrackRelevance(track, rawQuery, matchedLyricsMap = new Map()) {
   // If no relevance was established and not a lyric match, track is completely irrelevant
   if (bestScore === 0) {
     return 0;
+  }
+
+  // Version Preference Alignment:
+  // If user searched for a specific alternate version (e.g. "Kesariya Acoustic"), boost that version (+22,000).
+  // Otherwise prefer Original ('standard') (+12,000) above Remix/Slowed/Live/Cover so original wins Top Result!
+  if (wantsAlternate) {
+    if (trackVersion === requestedVersion) bestScore += 22000;
+    else if (trackVersion === 'standard') bestScore += 4000;
+  } else {
+    if (trackVersion === 'standard') bestScore += 12000;
+    else if (['remix', 'lofi', 'slowed_reverb', 'cover', 'instrumental'].includes(trackVersion)) {
+      bestScore -= 12000;
+    }
   }
 
   // Superstar & Renowned Hitmakers Priority (+15,000 points)
@@ -478,22 +519,15 @@ function scoreTrackRelevance(track, rawQuery, matchedLyricsMap = new Map()) {
 
   // Popularity scaling based on stream / view counts (capped at +10,000 to never override relevance)
   const plays = track.playCount || track.viewCount || 0;
-  if (plays >= 100000000) bestScore += 10000;      // 100M+
-  else if (plays >= 20000000) bestScore += 8000;   // 20M+
-  else if (plays >= 5000000) bestScore += 6000;    // 5M+
-  else if (plays >= 1000000) bestScore += 4000;    // 1M+
-  else if (plays >= 200000) bestScore += 2500;     // 200k+
-  else if (plays >= 50000) bestScore += 1000;      // 50k+
+  if (plays >= 100000000) bestScore += 10000;
+  else if (plays >= 20000000) bestScore += 8000;
+  else if (plays >= 5000000) bestScore += 6000;
+  else if (plays >= 1000000) bestScore += 4000;
+  else if (plays >= 200000) bestScore += 2500;
+  else if (plays >= 50000) bestScore += 1000;
 
-  // Bonus for direct 320kbps studio audio when scores are competitive
-  if (track.hasDirectAudio) {
-    bestScore += 2000;
-  }
-
-  // Verified artist / official channel
-  if (track.isVerified) {
-    bestScore += 2000;
-  }
+  if (track.hasDirectAudio) bestScore += 2000;
+  if (track.isVerified) bestScore += 2000;
 
   // STRICT PENALTY: Unsolicited Mashup Tracks (-60,000)
   const wantsMashup = /mashup|mash\s*up/i.test(rawQuery);
@@ -504,8 +538,8 @@ function scoreTrackRelevance(track, rawQuery, matchedLyricsMap = new Map()) {
   }
 
   // STRICT PENALTY: Unsolicited Covers, Karaoke, Remakes (-50,000)
-  const isCover = /cover|karaoke|instrumental|remake|tribute|ringtone|status/i.test(rawTitle);
-  const wantsCover = /cover|karaoke|instrumental|remake|tribute|ringtone|status/i.test(rawQuery);
+  const isCover = /\b(cover|karaoke|instrumental|remake|tribute|ringtone|status)\b/i.test(rawTitle);
+  const wantsCover = /\b(cover|karaoke|instrumental|remake|tribute|ringtone|status)\b/i.test(rawQuery);
   if (isCover && !wantsCover) {
     bestScore -= 50000;
   }
@@ -746,6 +780,119 @@ function getDiscoveryData() {
   };
 }
 
+/**
+ * Weighted Related-Song Recommendation Engine (Phase 2.5)
+ * Evaluates candidates based on:
+ * 1. Same primary artist / featured collaborator overlap
+ * 2. Similar / related artists from ListenBrainz & Deezer
+ * 3. Same or compatible language
+ * 4. Genre / audio characteristics / metadata match
+ * 5. User listening history artists (if signed in)
+ * 6. Diversity cap so results are varied and never repeat the Best Match recording
+ */
+function rankRelatedSongs(seedTrack, candidatePool = [], context = {}) {
+  if (!seedTrack || !Array.isArray(candidatePool)) return [];
+
+  const seedPrimary = extractPrimaryArtist(seedTrack.artist);
+  const seedAllArtists = new Set(extractAllNormalizedArtists(seedTrack.artist));
+  const seedLang = (seedTrack.language || '').toLowerCase().trim();
+  const seedGenre = (seedTrack.genre || '').toLowerCase().trim();
+  const similarArtistNames = new Set((context.similarArtists || []).map(a => normalizeString(a)));
+  const historyArtists = new Set((context.userHistoryArtists || []).map(a => normalizeString(a)));
+
+  const deduped = deduplicateAndMergeTracks(candidatePool);
+  const scored = [];
+
+  for (const cand of deduped) {
+    if (!cand || !cand.title) continue;
+    // Strictly never include duplicate copies of the exact same Best Match recording
+    if (areTracksIdentical(cand, seedTrack)) continue;
+
+    // Also reject near-identical copies of the same title/artist with standard version
+    const candVer = cand.versionTag || extractVersionTag(cand.title);
+    const seedVer = seedTrack.versionTag || extractVersionTag(seedTrack.title);
+    const sameNormTitle = normalizeString(cand.title) === normalizeString(seedTrack.title);
+    const isAltVersion = sameNormTitle && candVer !== seedVer;
+
+    // Exclude unsolicited mashups or long >15min compilations
+    const mash = isMashupTrack(cand);
+    const isMash = typeof mash === 'boolean' ? mash : Boolean(mash && mash.isMashup);
+    if (isMash || (cand.duration && cand.duration > 900)) continue;
+
+    let weight = 0;
+    let relationReason = 'Related Track';
+
+    const candPrimary = extractPrimaryArtist(cand.artist);
+    const candAll = extractAllNormalizedArtists(cand.artist);
+
+    if (isAltVersion) {
+      weight += 55;
+      relationReason = `${candVer.replace(/_/g, ' ').replace(/\b\w/g, c => c.toUpperCase())} Version`;
+    } else if (seedPrimary && candPrimary && candPrimary === seedPrimary) {
+      weight += 65;
+      relationReason = `More by ${cand.artist.split(',')[0].trim()}`;
+    } else if (candAll.some(a => seedAllArtists.has(a))) {
+      weight += 58;
+      relationReason = 'Featured Artist';
+    } else if (similarArtistNames.has(candPrimary) || candAll.some(a => similarArtistNames.has(a))) {
+      weight += 52;
+      relationReason = 'Similar Artist';
+    }
+
+    if (seedLang && cand.language && cand.language.toLowerCase().trim() === seedLang) {
+      weight += 24;
+    } else if (seedLang && cand.language && cand.language.toLowerCase().trim() !== seedLang) {
+      // Compatible Indian regional languages
+      const paired = ['hindi', 'punjabi', 'urdu', 'bhojpuri'];
+      if (paired.includes(seedLang) && paired.includes(cand.language.toLowerCase().trim())) {
+        weight += 10;
+      } else {
+        weight -= 25;
+      }
+    }
+
+    if (seedGenre && cand.genre && cand.genre.toLowerCase().includes(seedGenre)) {
+      weight += 18;
+      if (relationReason === 'Related Track') relationReason = `Similar ${cand.genre}`;
+    }
+
+    if (historyArtists.has(candPrimary)) {
+      weight += 15;
+      if (relationReason === 'Related Track') relationReason = 'Based on your listening';
+    }
+
+    const plays = cand.playCount || 0;
+    if (plays >= 10000000) weight += 12;
+    else if (plays >= 1000000) weight += 8;
+    else if (plays >= 100000) weight += 4;
+
+    if (cand.hasDirectAudio) weight += 5;
+
+    scored.push({
+      ...cand,
+      relationReason,
+      isAlternateVersion: isAltVersion,
+      _relatedScore: weight
+    });
+  }
+
+  scored.sort((a, b) => b._relatedScore - a._relatedScore);
+
+  // Enforce artist diversity in Related Songs (max 4 tracks per artist so feed feels rich & varied)
+  const artistCounts = new Map();
+  const diverse = [];
+  for (const item of scored) {
+    const pArt = extractPrimaryArtist(item.artist) || 'unknown';
+    const c = artistCounts.get(pArt) || 0;
+    if (c >= 4) continue;
+    artistCounts.set(pArt, c + 1);
+    const { _relatedScore, ...clean } = item;
+    diverse.push(clean);
+  }
+
+  return diverse;
+}
+
 module.exports = {
   normalizeSearchText,
   expandQueryVariants,
@@ -753,6 +900,8 @@ module.exports = {
   levenshteinDistance,
   searchLyrics,
   scoreTrackRelevance,
+  deduplicateAndMergeTracks,
+  rankRelatedSongs,
   fetchAutocomplete,
   getDiscoveryData
 };

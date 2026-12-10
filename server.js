@@ -11,8 +11,10 @@ const lyricsDiscoveryEngine = require('./scripts/lyrics_discovery_engine');
 const { cleanTrackTitle, extractArtists, extractSongVersion, computeLyricsMatchScore, validateLrcTimestamps } = require('./scripts/lyrics_matcher');
 const { analyzeTrackSilence } = require('./scripts/silence_detector');
 const { isMashupTrack, isEligibleForRecommendation } = require('./scripts/mashup_detector');
-const { getCanonicalTrackId, getTrackFingerprint, areTracksIdentical, extractPrimaryArtist, normalizeString } = require('./scripts/canonical_track');
+const { getCanonicalTrackId, getTrackFingerprint, areTracksIdentical, extractPrimaryArtist, extractVersionTag, normalizeString, deduplicateAndMergeTracks } = require('./scripts/canonical_track');
 const searchEngine = require('./scripts/search_engine');
+const metadataService = require('./services/music/metadataService');
+const musixmatchProvider = require('./services/music/musixmatchProvider');
 const { requireAuth, optionalAuth, getAuthenticatedUser } = require('./services/auth');
 const libraryService = require('./services/library');
 const soundtrackService = require('./services/soundtrackService');
@@ -407,21 +409,10 @@ function calculateRelevanceScore(track, query) {
 }
 
 function getDedupeKey(title, artist) {
-  const normTitle = (title || '')
-    .toLowerCase()
-    .replace(/\s*[\(\[](feat\.?|ft\.?|from|official|remix|lofi|slowed|reverb|audio|video|lyric|lyrics).*?[\)\]]/gi, '')
-    .replace(/[^a-z0-9]/g, '');
-
-  const artistTokens = (artist || '')
-    .toLowerCase()
-    .replace(/[^a-z0-9\s]/g, '')
-    .split(/\s+/)
-    .filter(w => w.length > 2 && !['and', 'the', 'feat', 'featuring', 'various', 'artists', 'from'].includes(w))
-    .sort()
-    .slice(0, 3)
-    .join('');
-
-  return `${normTitle}__${artistTokens}`;
+  const normTitle = normalizeString(title);
+  const primaryArtist = extractPrimaryArtist(artist);
+  const ver = extractVersionTag(title);
+  return `${normTitle}__${primaryArtist}__${ver}`;
 }
 
 // ==========================================================================
@@ -1020,13 +1011,15 @@ app.delete('/api/search/history', optionalAuth, async (req, res) => {
   }
 });
 
-// Unified Search Route with 10-Tier Relevance, Lyrics Search & Typo Expansion
-app.get('/api/search', async (req, res) => {
+// Unified Search Route with Intelligent Ranking, 4-Level Deduplication & Related Songs
+app.get('/api/search', optionalAuth, async (req, res) => {
   const query = (req.query.q || '').trim();
   const source = req.query.source || 'all'; // 'all', 'saavn', 'youtube'
+  const page = Math.max(1, parseInt(req.query.page || '1', 10));
+  const limit = Math.min(40, Math.max(10, parseInt(req.query.limit || '24', 10)));
 
   if (!query) {
-    return res.json({ success: true, results: [], count: 0 });
+    return res.json({ success: true, bestMatch: null, topResult: null, relatedSongs: [], results: [], count: 0 });
   }
 
   try {
@@ -1036,13 +1029,13 @@ app.get('/api/search', async (req, res) => {
     // 1. Parallel search: Saavn, YouTube, and Lyrics Search
     const searchPromises = [];
     if (source === 'saavn') {
-      searchPromises.push(searchSaavn(query, 30));
+      searchPromises.push(searchSaavn(query, 30, page));
       searchPromises.push(Promise.resolve([]));
     } else if (source === 'youtube') {
       searchPromises.push(Promise.resolve([]));
       searchPromises.push(searchYouTube(query, 30));
     } else {
-      searchPromises.push(searchSaavn(query, 30));
+      searchPromises.push(searchSaavn(query, 30, page));
       searchPromises.push(searchYouTube(query, 30));
     }
 
@@ -1060,7 +1053,7 @@ app.get('/api/search', async (req, res) => {
     let ytSongs = ytRes.status === 'fulfilled' ? (ytRes.value || []) : [];
     const lyricsMatches = lyricsRes.status === 'fulfilled' ? (lyricsRes.value || []) : [];
 
-    // Map lyric matches for quick lookup
+    // Fetch tracks discovered from lyrics index
     const lyricsExtraQueries = [];
     for (const lm of lyricsMatches) {
       if (lm && lm.title) {
@@ -1068,7 +1061,6 @@ app.get('/api/search', async (req, res) => {
       }
     }
 
-    // If lyrics search identified songs not found in main search, fetch them
     if (lyricsExtraQueries.length > 0) {
       const extraFetches = await Promise.allSettled(
         lyricsExtraQueries.slice(0, 3).map(eq => searchSaavn(eq, 5))
@@ -1076,8 +1068,7 @@ app.get('/api/search', async (req, res) => {
       for (const ef of extraFetches) {
         if (ef.status === 'fulfilled' && Array.isArray(ef.value)) {
           for (const s of ef.value) {
-            // Find corresponding lyric match
-            const match = lyricsMatches.find(lm => 
+            const match = lyricsMatches.find(lm =>
               s.title.toLowerCase().includes(lm.title.toLowerCase()) ||
               lm.title.toLowerCase().includes(s.title.toLowerCase())
             );
@@ -1092,10 +1083,8 @@ app.get('/api/search', async (req, res) => {
       }
     }
 
-    // Combine all tracks
+    // Combine all tracks & apply relevance scoring
     const allTracks = [...saavnSongs, ...ytSongs];
-
-    // Score all tracks with strict 10-tier scoring
     const scoredTracks = allTracks.map(track => {
       const score = searchEngine.scoreTrackRelevance(track, query, matchedLyricsMap);
       return {
@@ -1104,77 +1093,179 @@ app.get('/api/search', async (req, res) => {
         isLyricsMatch: track.isLyricsMatch || matchedLyricsMap.has(track.id),
         matchedLine: track.matchedLine || matchedLyricsMap.get(track.id) || null
       };
-    });
+    }).filter(t => t && t.score > 0);
 
-    // Sort by score in descending order
     scoredTracks.sort((a, b) => b.score - a.score);
 
-    // Smart deduplication: keep highest-scored version of each unique track
-    const seen = new Map();
-    const deduped = [];
+    // 2. 4-Level Deduplication & Cross-Provider Merging (eliminates repeated identical copies, keeps genuine versions)
+    const deduped = searchEngine.deduplicateAndMergeTracks(scoredTracks);
 
-    for (const track of scoredTracks) {
-      if (!track || !track.title) continue;
-      const key = getDedupeKey(track.title, track.artist);
-      if (!seen.has(key)) {
-        seen.set(key, true);
-        deduped.push(track);
-      }
-    }
-
-    // Ensure search page Top Result is strictly synchronized with the search bar autocomplete top song
+    // 3. Synchronize Top Result with Autocomplete if exact match exists
     try {
       const acData = await searchEngine.fetchAutocomplete(query);
       const topAcSong = acData?.suggestions?.songs?.[0];
-      if (topAcSong && topAcSong.title) {
+      if (topAcSong && topAcSong.title && deduped.length > 0) {
         const cleanAcTitle = searchEngine.normalizeSearchText(topAcSong.title);
         const cleanAcArtist = searchEngine.normalizeSearchText(topAcSong.artist || '');
-        const matchIdx = deduped.findIndex(t => {
-          const tTitle = searchEngine.normalizeSearchText(t.title);
-          const tArtist = searchEngine.normalizeSearchText(t.artist || '');
-          const idMatch = t.id && topAcSong.id && (String(t.id) === String(topAcSong.id) || String(t.id) === `saavn_${topAcSong.id}`);
-          const nameMatch = tTitle === cleanAcTitle && (
-            !cleanAcArtist || !tArtist || tArtist.includes(cleanAcArtist) || cleanAcArtist.includes(tArtist)
-          );
-          return idMatch || nameMatch;
-        });
+        const acVer = extractVersionTag(topAcSong.title);
+        const qVer = extractVersionTag(query);
 
-        if (matchIdx > 0) {
-          const [topTrack] = deduped.splice(matchIdx, 1);
-          topTrack.score = Math.max(topTrack.score || 0, (deduped[0]?.score || 100000) + 1000);
-          deduped.unshift(topTrack);
-        } else if (matchIdx === -1 && topAcSong.id) {
-          const topTrack = {
-            id: String(topAcSong.id).startsWith('saavn_') ? topAcSong.id : `saavn_${topAcSong.id}`,
-            title: topAcSong.title,
-            artist: topAcSong.artist || 'Artist',
-            album: topAcSong.album || '',
-            image: topAcSong.image || 'https://images.unsplash.com/photo-1511671782779-c97d3d27a1d4?w=300&auto=format&fit=crop&q=80',
-            duration: topAcSong.duration || 210,
-            durationStr: topAcSong.duration ? `${Math.floor(topAcSong.duration / 60)}:${String(topAcSong.duration % 60).padStart(2, '0')}` : '3:30',
-            source: 'saavn',
-            score: (deduped[0]?.score || 100000) + 1000,
-            hasDirectAudio: true
-          };
-          deduped.unshift(topTrack);
+        // Only elevate autocomplete hit when it aligns with requested version or top exact score
+        if (acVer === qVer || qVer === 'standard') {
+          const matchIdx = deduped.findIndex(t => {
+            const tTitle = searchEngine.normalizeSearchText(t.title);
+            const tArtist = searchEngine.normalizeSearchText(t.artist || '');
+            const idMatch = t.id && topAcSong.id && (String(t.id) === String(topAcSong.id) || String(t.id) === `saavn_${topAcSong.id}`);
+            const nameMatch = tTitle === cleanAcTitle && (!cleanAcArtist || !tArtist || tArtist.includes(cleanAcArtist) || cleanAcArtist.includes(tArtist));
+            return (idMatch || nameMatch) && (extractVersionTag(t.title) === acVer);
+          });
+
+          if (matchIdx > 0 && (deduped[matchIdx].score || 0) >= (deduped[0].score || 0) * 0.75) {
+            const [topTrack] = deduped.splice(matchIdx, 1);
+            topTrack.score = Math.max(topTrack.score || 0, (deduped[0]?.score || 100000) + 500);
+            deduped.unshift(topTrack);
+          }
         }
       }
-    } catch (acErr) {
-      // Fallback to scored ranking
+    } catch (acErr) {}
+
+    let bestMatch = deduped[0] || null;
+
+    // 4. Enrich Best Match metadata & gather Related Songs via Open-Source / Public APIs + Catalog
+    let relatedPool = deduped.slice(1);
+    const similarArtistNames = [];
+    const userHistoryArtists = [];
+
+    if (bestMatch) {
+      const primaryArtist = (bestMatch.artist || '').split(',')[0].trim();
+      const extraPromises = [];
+
+      // Enrich top match cleanly (bounded timeout 2.5s so search remains snappy)
+      extraPromises.push(
+        Promise.race([
+          metadataService.enrichTrackMetadata(bestMatch),
+          new Promise(resolve => setTimeout(() => resolve(bestMatch), 2500))
+        ]).then(enriched => {
+          bestMatch = enriched;
+        }).catch(() => {})
+      );
+
+      // Same artist & featured artist catalog discovery
+      if (primaryArtist && primaryArtist !== 'Various Artists' && primaryArtist !== 'Universal Artist') {
+        extraPromises.push(
+          searchSaavn(`${primaryArtist} songs`, 12, page).then(tracks => {
+            relatedPool.push(...tracks);
+          }).catch(() => {})
+        );
+      }
+
+      // Similar-vibe / same-language fallback tracks if deduped list is thin
+      if (relatedPool.length < 10) {
+        const lang = bestMatch.language || detectSongLanguage(bestMatch.title, bestMatch.artist, '');
+        extraPromises.push(
+          searchSaavn(`${lang} romantic hits`, 10, page).then(tracks => {
+            relatedPool.push(...tracks);
+          }).catch(() => {})
+        );
+      }
+
+      await Promise.allSettled(extraPromises);
+
+      // Query Deezer / ListenBrainz related artists asynchronously using enriched IDs if present
+      if (bestMatch.deezerArtistId) {
+        try {
+          const dzRelated = await Promise.race([
+            metadataService.deezer.getRelatedArtists(bestMatch.deezerArtistId, 5),
+            new Promise(r => setTimeout(() => r([]), 1500))
+          ]);
+          for (const a of dzRelated) similarArtistNames.push(a.name);
+        } catch (e) {}
+      } else if (bestMatch.artistMbid) {
+        try {
+          const lbRelated = await Promise.race([
+            metadataService.listenBrainz.getSimilarArtists(bestMatch.artistMbid, 5),
+            new Promise(r => setTimeout(() => r([]), 1500))
+          ]);
+          for (const a of lbRelated) similarArtistNames.push(a.name);
+        } catch (e) {}
+      }
+
+      // If ListenBrainz/Deezer surfaced related artists, pull playable tracks for top 2 similar artists
+      if (similarArtistNames.length > 0 && relatedPool.length < 18) {
+        const simFetches = await Promise.allSettled(
+          similarArtistNames.slice(0, 2).map(name => searchSaavn(`${name} hits`, 5, 1))
+        );
+        for (const sf of simFetches) {
+          if (sf.status === 'fulfilled' && Array.isArray(sf.value)) {
+            relatedPool.push(...sf.value);
+          }
+        }
+      }
+
+      bestMatch.matchType = 'best_match';
     }
+
+    const relatedSongs = bestMatch
+      ? searchEngine.rankRelatedSongs(bestMatch, relatedPool, {
+          similarArtists: similarArtistNames,
+          userHistoryArtists
+        }).slice(0, limit)
+      : [];
+
+    const combinedResults = bestMatch ? [bestMatch, ...relatedSongs] : [];
 
     res.json({
       success: true,
       query,
       intent: intent.type,
-      count: deduped.length,
-      topResult: deduped[0] || null,
-      results: deduped,
-      lyricsMatches: deduped.filter(t => t.isLyricsMatch)
+      page,
+      limit,
+      hasMore: relatedSongs.length >= Math.min(limit, 15),
+      count: combinedResults.length,
+      bestMatch,
+      topResult: bestMatch,
+      relatedSongs,
+      results: combinedResults,
+      lyricsMatches: combinedResults.filter(t => t.isLyricsMatch)
     });
   } catch (err) {
     console.error('Search error:', err);
     res.status(500).json({ success: false, error: 'Failed to search songs' });
+  }
+});
+
+// Lazy Track Metadata Enrichment Endpoint (MusicBrainz + Cover Art Archive + Deezer)
+app.get('/api/tracks/enrich', async (req, res) => {
+  const title = (req.query.title || '').trim();
+  const artist = (req.query.artist || '').trim();
+  const album = (req.query.album || '').trim();
+  const isrc = (req.query.isrc || '').trim();
+  const id = (req.query.id || '').trim();
+
+  if (!title) {
+    return res.status(400).json({ success: false, error: 'Track title is required' });
+  }
+
+  try {
+    const enriched = await metadataService.enrichTrackMetadata({ id, title, artist, album, isrc });
+    return res.json({
+      success: true,
+      metadata: {
+        isrc: enriched.isrc || null,
+        mbid: enriched.mbid || null,
+        releaseMbid: enriched.releaseMbid || null,
+        artistMbid: enriched.artistMbid || null,
+        featuredArtists: enriched.featuredArtists || [],
+        album: enriched.album || '',
+        albumVerified: Boolean(enriched.albumVerified),
+        releaseDate: enriched.releaseDate || null,
+        genre: enriched.genre || null,
+        artworkUrl: enriched.artworkUrl || null,
+        coverArtArchiveUrl: enriched.coverArtArchiveUrl || null
+      }
+    });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: 'Metadata enrichment failed' });
   }
 });
 
@@ -2105,9 +2196,11 @@ app.get('/api/lyrics', async (req, res) => {
   const album = (req.query.album || '').trim();
   const duration = req.query.duration ? parseInt(req.query.duration, 10) : null;
   const trackId = (req.query.trackId || '').trim();
+  const isrc = (req.query.isrc || '').trim();
+  const mbid = (req.query.mbid || '').trim();
 
   if (!track) {
-    return res.json({ success: false, message: 'Track name is required' });
+    return res.json({ success: false, lyricsAvailable: false, message: 'Track name is required' });
   }
 
   try {
@@ -2117,12 +2210,14 @@ app.get('/api/lyrics', async (req, res) => {
       artist,
       album,
       duration,
-      trackId
+      trackId,
+      isrc,
+      mbid
     });
     return res.json(result);
   } catch (err) {
     console.error('Lyrics discovery error:', err.message);
-    return res.json({ success: false, verified: false, message: "Lyrics aren't available for this track yet." });
+    return res.json({ success: false, verified: false, lyricsAvailable: false, message: "Lyrics aren't available for this track yet." });
   }
 });
 
@@ -2141,10 +2236,17 @@ app.post('/api/lyrics/contribute', (req, res) => {
   }
 });
 
-// Lyrics Discovery Status & Diagnostics Endpoint
+// Lyrics Discovery Status & Diagnostics Endpoint (No secret key exposure)
 app.get('/api/lyrics/status', (req, res) => {
   res.json({
     success: true,
+    musixmatchConfigured: musixmatchProvider.isConfigured(),
+    providers: [
+      ...(musixmatchProvider.isConfigured() ? ['musixmatch'] : []),
+      'lrclib',
+      'jiosaavn',
+      'lyrics_ovh'
+    ],
     verifiedCount: Object.keys(lyricsDiscoveryEngine.verifiedDb || {}).length,
     contributedCount: Object.keys(lyricsDiscoveryEngine.contributedDb || {}).length
   });

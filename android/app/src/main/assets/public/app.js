@@ -110,6 +110,20 @@
     })(),
     autocompleteCache: new Map(),
     autocompleteAbortController: null,
+    searchAbortController: null,
+    searchPage: 1,
+    lastSearchQuery: '',
+    selectedTrackState: {
+      selectedTrackId: null,
+      selectedRecordingId: null,
+      lyricsLoading: false,
+      lyricsAvailable: false,
+      lyricsContent: null,
+      lyricsProvider: null,
+      albumMetadata: null,
+      albumVisible: false,
+      lyricsError: null
+    },
     selectedDropdownIndex: -1,
     discoveryData: null,
     restoredResumeTime: 0,
@@ -360,7 +374,7 @@
     searchGoDownloadedBtn: document.getElementById('searchGoDownloadedBtn'),
     playlistBackBtn: document.getElementById('playlistBackBtn'),
 
-    // Lyrics View
+    // Lyrics View (Lyrics-only surface)
     lyricsAlbumCover: document.getElementById('lyricsAlbumCover'),
     lyricsTrackTitle: document.getElementById('lyricsTrackTitle'),
     lyricsTrackArtist: document.getElementById('lyricsTrackArtist'),
@@ -369,7 +383,29 @@
     lyricsLoadingText: document.getElementById('lyricsLoadingText'),
     lyricsLinesContainer: document.getElementById('lyricsLinesContainer'),
     lyricsScrollBody: document.getElementById('lyricsScrollBody'),
+    lyricsAttributionFooter: document.getElementById('lyricsAttributionFooter'),
     closeLyricsBtn: document.getElementById('closeLyricsBtn'),
+    // Separate Album Sections (Outside #lyricsView)
+    desktopAlbumSection: document.getElementById('desktopAlbumSection'),
+    desktopAlbumArt: document.getElementById('desktopAlbumArt'),
+    desktopAlbumTitle: document.getElementById('desktopAlbumTitle'),
+    desktopAlbumArtist: document.getElementById('desktopAlbumArtist'),
+    desktopAlbumSub: document.getElementById('desktopAlbumSub'),
+    queueAlbumSection: document.getElementById('queueAlbumSection'),
+    queueAlbumArt: document.getElementById('queueAlbumArt'),
+    queueAlbumTitle: document.getElementById('queueAlbumTitle'),
+    queueAlbumArtist: document.getElementById('queueAlbumArtist'),
+    queueAlbumSub: document.getElementById('queueAlbumSub'),
+    mobTrackAlbumSection: document.getElementById('mobTrackAlbumSection'),
+    mobAlbumSectionArt: document.getElementById('mobAlbumSectionArt'),
+    mobAlbumSectionTitle: document.getElementById('mobAlbumSectionTitle'),
+    mobAlbumSectionArtist: document.getElementById('mobAlbumSectionArtist'),
+    mobAlbumSectionSub: document.getElementById('mobAlbumSectionSub'),
+    searchErrorState: document.getElementById('searchErrorState'),
+    searchErrorText: document.getElementById('searchErrorText'),
+    searchRetryBtn: document.getElementById('searchRetryBtn'),
+    searchPaginationWrap: document.getElementById('searchPaginationWrap'),
+    searchLoadMoreBtn: document.getElementById('searchLoadMoreBtn'),
     lyricsSyncControls: document.getElementById('lyricsSyncControls'),
     lyricsSyncMinus: document.getElementById('lyricsSyncMinus'),
     lyricsSyncPlus: document.getElementById('lyricsSyncPlus'),
@@ -966,13 +1002,18 @@
       updateLyricsEdgeGlowState();
     }
 
-    // 9. Reset and Clean Lyrics View Immediately for New Track
+    // 9. Reset and Clean Lyrics View & Album Sections Immediately for New Track (Phase 5 & 6)
     state.lyrics = [];
     state.hasSyncedLyrics = false;
     state.activeLyricIndex = -1;
     state.currentLyricsData = null;
     state.currentLyricsTrackId = track.id;
+    resetSelectedTrackLyricsAndAlbumState(track);
     if (elements.lyricsLinesContainer) elements.lyricsLinesContainer.innerHTML = '';
+    if (elements.lyricsAttributionFooter) {
+      elements.lyricsAttributionFooter.style.display = 'none';
+      elements.lyricsAttributionFooter.textContent = '';
+    }
     updateMobileLyricsPreview(-3);
     if (elements.lyricsLoading) {
       elements.lyricsLoading.style.display = 'flex';
@@ -993,6 +1034,148 @@
     if (!options.skipLyrics) {
       loadLyricsForTrack(track);
     }
+  }
+
+  function isReliableAlbumMetadata(albumName) {
+    if (!albumName || typeof albumName !== 'string') return false;
+    const trimmed = albumName.trim();
+    if (trimmed.length < 2) return false;
+    const lower = trimmed.toLowerCase();
+    return !['single', 'singles', 'unknown', 'unknown album', 'musisurf', 'downloaded track', 'untitled'].includes(lower);
+  }
+
+  function resetSelectedTrackLyricsAndAlbumState(track = null) {
+    state.selectedTrackState = {
+      selectedTrackId: track?.id || null,
+      selectedRecordingId: track?.mbid || track?.isrc || track?.id || null,
+      lyricsLoading: Boolean(track),
+      lyricsAvailable: false,
+      lyricsContent: null,
+      lyricsProvider: null,
+      albumMetadata: null,
+      albumVisible: false,
+      lyricsError: null
+    };
+    updateAlbumSectionsVisibility();
+  }
+
+  function updateAlbumSectionsVisibility() {
+    const st = state.selectedTrackState || {};
+    const track = state.currentTrack;
+    const matchesCurrent = !track || !st.selectedTrackId || String(st.selectedTrackId) === String(track.id);
+    const meta = st.albumMetadata;
+    const hasReliableAlbum = Boolean(meta && isReliableAlbumMetadata(meta.album));
+    const shouldShow = Boolean(matchesCurrent && st.lyricsAvailable === true && !st.lyricsLoading && hasReliableAlbum);
+    st.albumVisible = shouldShow;
+
+    const sections = [
+      {
+        root: elements.desktopAlbumSection,
+        art: elements.desktopAlbumArt,
+        title: elements.desktopAlbumTitle,
+        artist: elements.desktopAlbumArtist,
+        sub: elements.desktopAlbumSub,
+        displayMode: 'flex'
+      },
+      {
+        root: elements.queueAlbumSection,
+        art: elements.queueAlbumArt,
+        title: elements.queueAlbumTitle,
+        artist: elements.queueAlbumArtist,
+        sub: elements.queueAlbumSub,
+        displayMode: 'flex'
+      },
+      {
+        root: elements.mobTrackAlbumSection,
+        art: elements.mobAlbumSectionArt,
+        title: elements.mobAlbumSectionTitle,
+        artist: elements.mobAlbumSectionArtist,
+        sub: elements.mobAlbumSectionSub,
+        displayMode: 'flex'
+      }
+    ];
+
+    sections.forEach(sec => {
+      if (!sec.root) return;
+      if (!shouldShow) {
+        sec.root.style.display = 'none';
+        sec.root.dataset.albumVisible = 'false';
+        if (sec.title) sec.title.textContent = '';
+        if (sec.artist) sec.artist.textContent = '';
+        if (sec.sub) sec.sub.textContent = '';
+        if (sec.art) sec.art.removeAttribute('src');
+        return;
+      }
+
+      sec.root.style.display = sec.displayMode;
+      sec.root.dataset.albumVisible = 'true';
+      if (sec.title) sec.title.textContent = meta.album;
+      if (sec.artist) sec.artist.textContent = meta.artist || track?.artist || '';
+      const subParts = [];
+      if (meta.releaseDate || meta.year) subParts.push(String(meta.releaseDate || meta.year).slice(0, 4));
+      if (meta.genre) subParts.push(meta.genre);
+      if (sec.sub) sec.sub.textContent = subParts.join(' • ');
+      if (sec.art) {
+        const artSrc = meta.artworkUrl || track?.image || DEFAULT_ALBUM_ART;
+        sec.art.onerror = function() {
+          this.onerror = null;
+          this.src = DEFAULT_ALBUM_ART;
+        };
+        sec.art.src = artSrc;
+        sec.art.alt = `${meta.album} Cover`;
+      }
+    });
+
+    if (elements.nowPlayingPanelBtn) {
+      elements.nowPlayingPanelBtn.style.display = shouldShow ? 'inline-flex' : 'none';
+    }
+    if (!shouldShow && elements.nowPlayingPanel && elements.nowPlayingPanel.style.display !== 'none') {
+      elements.nowPlayingPanel.style.display = 'none';
+      const appEl = document.getElementById('app');
+      if (appEl) appEl.classList.remove('has-now-playing-panel');
+      if (elements.nowPlayingPanelBtn) elements.nowPlayingPanelBtn.classList.remove('active');
+    }
+  }
+
+  async function resolveAndRevealAlbumForTrack(trackObj, lyricsData, reqId, targetEpoch) {
+    if (!trackObj || !lyricsData) return;
+    if (reqId !== state.currentLyricsRequestId || targetEpoch !== state.trackEpoch) return;
+
+    let albumName = isReliableAlbumMetadata(lyricsData.albumName) ? lyricsData.albumName : (isReliableAlbumMetadata(trackObj.album) ? trackObj.album : '');
+    let releaseDate = trackObj.releaseDate || trackObj.year || null;
+    let genre = trackObj.genre || null;
+    let artworkUrl = trackObj.coverArtArchiveUrl || trackObj.artworkUrl || trackObj.image || DEFAULT_ALBUM_ART;
+
+    // Enrich missing album/release metadata lazily from MusicBrainz / Cover Art Archive / Deezer
+    if (!albumName && navigator.onLine && trackObj.title) {
+      try {
+        const qs = `title=${encodeURIComponent(trackObj.title)}&artist=${encodeURIComponent(trackObj.artist || '')}&id=${encodeURIComponent(trackObj.id || '')}${trackObj.isrc ? `&isrc=${encodeURIComponent(trackObj.isrc)}` : ''}`;
+        const res = await fetch(`/api/tracks/enrich?${qs}`);
+        if (res.ok) {
+          const eData = await res.json();
+          if (reqId !== state.currentLyricsRequestId || targetEpoch !== state.trackEpoch) return;
+          if (eData.success && eData.metadata) {
+            if (isReliableAlbumMetadata(eData.metadata.album)) albumName = eData.metadata.album;
+            releaseDate = releaseDate || eData.metadata.releaseDate;
+            genre = genre || eData.metadata.genre;
+            artworkUrl = eData.metadata.coverArtArchiveUrl || eData.metadata.artworkUrl || artworkUrl;
+          }
+        }
+      } catch (e) {}
+    }
+
+    if (reqId !== state.currentLyricsRequestId || targetEpoch !== state.trackEpoch) return;
+    if (!state.selectedTrackState || !state.selectedTrackState.lyricsAvailable) return;
+
+    state.selectedTrackState.albumMetadata = isReliableAlbumMetadata(albumName) ? {
+      album: albumName,
+      artist: trackObj.artist || lyricsData.artistName || '',
+      releaseDate,
+      genre,
+      artworkUrl
+    } : null;
+
+    updateAlbumSectionsVisibility();
   }
 
   let lastAdvanceCallTime = 0;
@@ -5830,17 +6013,33 @@
     const reqId = ++state.currentLyricsRequestId;
     const targetEpoch = state.trackEpoch || 0;
 
-    // Reset state & UI immediately (clean previous song's lyrics immediately)
+    // Reset state & UI immediately (clean previous song's lyrics and album visibility immediately)
     elements.lyricsLoading.style.display = 'flex';
     const loadingP = elements.lyricsLoadingText || elements.lyricsLoading.querySelector('p');
     if (loadingP) loadingP.textContent = 'Checking saved verified lyrics...';
 
     elements.lyricsLinesContainer.innerHTML = '';
+    if (elements.lyricsAttributionFooter) {
+      elements.lyricsAttributionFooter.style.display = 'none';
+      elements.lyricsAttributionFooter.textContent = '';
+    }
     state.lyrics = [];
     state.hasSyncedLyrics = false;
     state.activeLyricIndex = -1;
     state.currentLyricsData = null;
     state.currentLyricsTrackId = trackId;
+    state.selectedTrackState = {
+      selectedTrackId: trackId,
+      selectedRecordingId: trackObj?.mbid || trackObj?.isrc || trackId,
+      lyricsLoading: true,
+      lyricsAvailable: false,
+      lyricsContent: null,
+      lyricsProvider: null,
+      albumMetadata: null,
+      albumVisible: false,
+      lyricsError: null
+    };
+    updateAlbumSectionsVisibility();
     updateMobileLyricsPreview(-3);
     resetLyricsScrollToTop(true);
 
@@ -5893,12 +6092,22 @@
         if (cachedData.syncedLyrics) {
           state.currentLyricsData = cachedData;
           state.rawSyncedLyrics = cachedData.syncedLyrics;
+          state.selectedTrackState.lyricsLoading = false;
+          state.selectedTrackState.lyricsAvailable = true;
+          state.selectedTrackState.lyricsProvider = cachedData.provider || 'cache';
+          state.selectedTrackState.lyricsContent = cachedData.syncedLyrics;
           const parsed = parseLrc(cachedData.syncedLyrics, (state.lyricsAutoIntroOffset || 0) + (state.lyricsManualOffset || 0));
           renderLyricsLines(parsed, cachedData.language, cachedData.script, cachedData);
+          resolveAndRevealAlbumForTrack(trackObj || { id: trackId, title, artist, album }, cachedData, reqId, targetEpoch);
           return;
         } else if (cachedData.plainLyrics) {
           state.currentLyricsData = cachedData;
+          state.selectedTrackState.lyricsLoading = false;
+          state.selectedTrackState.lyricsAvailable = true;
+          state.selectedTrackState.lyricsProvider = cachedData.provider || 'cache';
+          state.selectedTrackState.lyricsContent = cachedData.plainLyrics;
           renderPlainLyrics(cachedData.plainLyrics, cachedData.language, cachedData.script, cachedData);
+          resolveAndRevealAlbumForTrack(trackObj || { id: trackId, title, artist, album }, cachedData, reqId, targetEpoch);
           return;
         }
       }
@@ -5907,6 +6116,11 @@
     // Offline check
     if (!navigator.onLine) {
       if (targetEpoch === state.trackEpoch && state.currentTrack?.id === trackId) {
+        state.selectedTrackState.lyricsLoading = false;
+        state.selectedTrackState.lyricsAvailable = false;
+        state.selectedTrackState.lyricsError = 'OFFLINE';
+        state.selectedTrackState.albumMetadata = null;
+        updateAlbumSectionsVisibility();
         elements.lyricsLoading.style.display = 'none';
         elements.lyricsLinesContainer.innerHTML = `
           <div class="lyrics-offline-state" style="text-align: center; color: var(--text-secondary); padding: 80px 20px;">
@@ -5954,6 +6168,8 @@
       let queryStr = `track=${encodeURIComponent(title)}&artist=${encodeURIComponent(artist)}`;
       if (album) queryStr += `&album=${encodeURIComponent(album)}`;
       if (duration > 0) queryStr += `&duration=${duration}`;
+      if (trackObj?.isrc) queryStr += `&isrc=${encodeURIComponent(trackObj.isrc)}`;
+      if (trackObj?.mbid) queryStr += `&mbid=${encodeURIComponent(trackObj.mbid)}`;
 
       const res = await fetch(`/api/lyrics?${queryStr}`, { signal: abortSignal });
       const data = await res.json();
@@ -5972,11 +6188,25 @@
 
       elements.lyricsLoading.style.display = 'none';
 
-      if (data && data.success) {
+      if (data && data.success && (data.syncedLyrics || data.plainLyrics)) {
         state.currentLyricsData = data;
         if (!state.lyricsCache) state.lyricsCache = {};
         state.lyricsCache[cacheKey] = data;
         setPersistentVerifiedLyrics(cacheKey, data);
+
+        state.selectedTrackState.lyricsLoading = false;
+        state.selectedTrackState.lyricsAvailable = true;
+        state.selectedTrackState.lyricsProvider = data.provider || 'verified';
+        state.selectedTrackState.lyricsContent = data.syncedLyrics || data.plainLyrics;
+
+        if (elements.lyricsAttributionFooter) {
+          if (data.attribution) {
+            elements.lyricsAttributionFooter.textContent = data.attribution;
+            elements.lyricsAttributionFooter.style.display = 'block';
+          } else {
+            elements.lyricsAttributionFooter.style.display = 'none';
+          }
+        }
 
         if (data.syncedLyrics) {
           state.rawSyncedLyrics = data.syncedLyrics;
@@ -6003,18 +6233,20 @@
           const parsed = parseLrc(data.syncedLyrics, autoIntroOffset + manualOffset);
           if (parsed.length > 0) {
             renderLyricsLines(parsed, data.language, data.script, data);
+            resolveAndRevealAlbumForTrack(trackObj || { id: trackId, title, artist, album }, data, reqId, targetEpoch);
             return;
           }
         }
 
         if (data.plainLyrics) {
           renderPlainLyrics(data.plainLyrics, data.language, data.script, data);
+          resolveAndRevealAlbumForTrack(trackObj || { id: trackId, title, artist, album }, data, reqId, targetEpoch);
           return;
         }
       }
 
       // No verified lyrics found across providers -> Honest Unavailable State
-      renderLyricsUnavailable(title, artist, trackId);
+      renderLyricsUnavailable(title, artist, trackId, data?.message);
     } catch (err) {
       if (state.lyricsLoadingTimers && state.lyricsLoadingTimers.length) {
         state.lyricsLoadingTimers.forEach(id => clearTimeout(id));
@@ -6024,6 +6256,7 @@
       console.warn('Lyrics fetch failed:', err);
       if (reqId !== state.currentLyricsRequestId || targetEpoch !== state.trackEpoch || (state.currentTrack && state.currentTrack.id !== trackId)) return;
       elements.lyricsLoading.style.display = 'none';
+      state.selectedTrackState.lyricsError = err.message || 'FETCH_ERROR';
       renderLyricsUnavailable(title, artist, trackId);
     }
   }
@@ -6237,12 +6470,24 @@
     resetLyricsScrollToTop(true);
   }
 
-  function renderLyricsUnavailable(title, artist, trackId) {
+  function renderLyricsUnavailable(title, artist, trackId, customMessage = null) {
     elements.lyricsLinesContainer.innerHTML = '';
+    if (elements.lyricsAttributionFooter) {
+      elements.lyricsAttributionFooter.style.display = 'none';
+      elements.lyricsAttributionFooter.textContent = '';
+    }
     state.lyrics = [];
     state.hasSyncedLyrics = false;
     state.activeLyricIndex = -1;
     state.currentLyricsData = null;
+    if (state.selectedTrackState) {
+      state.selectedTrackState.lyricsLoading = false;
+      state.selectedTrackState.lyricsAvailable = false;
+      state.selectedTrackState.lyricsContent = null;
+      state.selectedTrackState.albumMetadata = null;
+      state.selectedTrackState.albumVisible = false;
+    }
+    updateAlbumSectionsVisibility();
     resetLyricsScrollToTop(true);
 
     if (elements.lyricsSyncControls) elements.lyricsSyncControls.style.display = 'none';
@@ -6251,6 +6496,7 @@
 
     const box = document.createElement('div');
     box.className = 'lyrics-unavailable-box';
+    const subMsg = customMessage || `We couldn't find verified lyrics for "${escapeHtml(title)}"${artist ? ` by ${escapeHtml(artist)}` : ''}.`;
     box.innerHTML = `
       <div class="lyrics-unavailable-icon">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
@@ -6261,7 +6507,7 @@
         </svg>
       </div>
       <h3 class="lyrics-unavailable-title">Lyrics aren't available for this track yet</h3>
-      <p class="lyrics-unavailable-sub">We couldn't find verified lyrics for "${escapeHtml(title)}" by ${escapeHtml(artist)}.</p>
+      <p class="lyrics-unavailable-sub">${escapeHtml(subMsg)}</p>
       <button class="lyrics-contribute-btn" id="lyricsContributeBtn" type="button">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
           <line x1="12" y1="5" x2="12" y2="19" />
@@ -7528,16 +7774,21 @@
     }
   }
 
-  async function performSearch(query) {
+  async function performSearch(query, page = 1, append = false) {
     if (!query) return;
     if (elements.searchAutocompleteDropdown) elements.searchAutocompleteDropdown.style.display = 'none';
     switchView('search');
     if (elements.searchRecentSection) elements.searchRecentSection.style.display = 'none';
     elements.searchBrowseSection.style.display = 'none';
-    elements.searchResultsWrapper.style.display = 'none';
+    if (!append) {
+      elements.searchResultsWrapper.style.display = 'none';
+    }
     elements.searchEmptyState.style.display = 'none';
+    if (elements.searchErrorState) elements.searchErrorState.style.display = 'none';
 
     saveSearchHistoryQuery(query);
+    state.lastSearchQuery = query;
+    state.searchPage = page;
 
     if (!navigator.onLine) {
       if (elements.searchLoading) elements.searchLoading.style.display = 'none';
@@ -7546,53 +7797,86 @@
     }
 
     if (elements.searchOfflineState) elements.searchOfflineState.style.display = 'none';
-    elements.searchLoading.style.display = 'flex';
+    if (!append && elements.searchLoading) elements.searchLoading.style.display = 'flex';
+
+    // Cancel any previous in-flight search request
+    if (state.searchAbortController) {
+      try { state.searchAbortController.abort(); } catch (e) {}
+    }
+    state.searchAbortController = new AbortController();
+    const signal = state.searchAbortController.signal;
 
     try {
-      const url = `/api/search?q=${encodeURIComponent(query)}&source=${state.searchSource}`;
-      const res = await fetch(url);
+      const url = `/api/search?q=${encodeURIComponent(query)}&source=${state.searchSource}&page=${page}&limit=24`;
+      const res = await fetch(url, { signal });
+      if (!res.ok) throw new Error(`Search failed (${res.status})`);
       const data = await res.json();
 
-      elements.searchLoading.style.display = 'none';
+      if (elements.searchLoading) elements.searchLoading.style.display = 'none';
 
-      if (!data.success || !data.results || data.results.length === 0) {
-        elements.searchEmptyState.style.display = 'flex';
+      if (!data.success || (!data.bestMatch && (!data.results || data.results.length === 0))) {
+        if (!append) elements.searchEmptyState.style.display = 'flex';
         return;
       }
 
-      renderSearchResults(data.results, data);
+      if (append && elements.fullSongsTable) {
+        const tbody = elements.fullSongsTable.querySelector('tbody');
+        const extraSongs = Array.isArray(data.relatedSongs) ? data.relatedSongs : [];
+        if (tbody && extraSongs.length > 0) {
+          const existingIds = new Set(Array.from(tbody.querySelectorAll('tr')).map(r => r.dataset.trackId));
+          const fresh = extraSongs.filter(t => t && !existingIds.has(String(t.id)));
+          const offset = tbody.querySelectorAll('tr').length;
+          fresh.forEach((track, idx) => {
+            const tr = createTableRow(track, offset + idx + 1, null, false);
+            tbody.appendChild(tr);
+          });
+          if (elements.resultsCount) elements.resultsCount.textContent = tbody.querySelectorAll('tr').length;
+        }
+        if (elements.searchPaginationWrap) {
+          elements.searchPaginationWrap.style.display = data.hasMore ? 'flex' : 'none';
+        }
+      } else {
+        renderSearchResults(data.results, data);
+      }
     } catch (err) {
+      if (err.name === 'AbortError') return;
       console.warn('Search failed:', err);
-      elements.searchLoading.style.display = 'none';
-      elements.searchEmptyState.style.display = 'flex';
+      if (elements.searchLoading) elements.searchLoading.style.display = 'none';
+      if (!append) {
+        if (elements.searchErrorState) {
+          elements.searchErrorState.style.display = 'flex';
+          if (elements.searchErrorText) {
+            elements.searchErrorText.textContent = 'Search encountered a network error. Please try again.';
+          }
+        } else {
+          elements.searchEmptyState.style.display = 'flex';
+        }
+      }
     }
   }
 
   function renderSearchResults(results, meta = {}) {
     elements.searchResultsWrapper.style.display = 'block';
-    elements.resultsCount.textContent = results.length;
 
-    // Top Result: strictly synchronized with the search bar autocomplete top song
-    const currentQ = (elements.globalSearchInput?.value || meta.query || '').trim().toLowerCase();
-    const acCache = state.autocompleteCache?.get(currentQ) || state.autocompleteCache?.get(`ac_${currentQ}`);
-    const topAcSong = (acCache?.songs && acCache.songs[0]) || (acCache?.suggestions?.songs && acCache.suggestions.songs[0]);
-    if (topAcSong && results && results.length > 1) {
-      const cleanAcTitle = (topAcSong.title || '').toLowerCase().trim();
-      const matchIdx = results.findIndex(t => 
-        (t.id && topAcSong.id && (String(t.id) === String(topAcSong.id) || String(t.id) === `saavn_${topAcSong.id}` || String(t.id).replace(/^saavn_/, '') === String(topAcSong.id).replace(/^saavn_/, ''))) ||
-        (t.title && t.title.toLowerCase().trim() === cleanAcTitle)
-      );
-      if (matchIdx > 0) {
-        const [matched] = results.splice(matchIdx, 1);
-        results.unshift(matched);
-      }
+    const bestMatch = meta.bestMatch || meta.topResult || results[0];
+    if (!bestMatch) {
+      elements.searchEmptyState.style.display = 'flex';
+      return;
     }
 
-    const top = results[0];
+    // Related songs strictly exclude Best Match to ensure zero duplicate representations
+    let relatedSongs = Array.isArray(meta.relatedSongs)
+      ? meta.relatedSongs.filter(t => t && String(t.id) !== String(bestMatch.id))
+      : results.slice(1).filter(t => t && String(t.id) !== String(bestMatch.id));
+
+    elements.resultsCount.textContent = relatedSongs.length;
+
+    const top = bestMatch;
     const isTopLiked = state.likedSongs.some(s => s.id === top.id);
     const isPlayingThisTop = state.isPlaying && state.currentTrack && state.currentTrack.id === top.id;
-    const isLyricsMatch = Boolean(top.isLyricsMatch);
-    const lyricSnippet = top.matchedLine || null;
+    const versionBadge = (top.versionTag && top.versionTag !== 'standard')
+      ? `<span class="version-tag-badge">${escapeHtml(top.versionTag.replace(/_/g, ' '))}</span>`
+      : '';
 
     elements.topResultCard.dataset.trackId = top.id;
     elements.topResultCard._trackData = top;
@@ -7601,10 +7885,10 @@
       <div class="top-result-header-row">
         <img src="${top.image}" alt="${escapeHtml(top.title)}" class="top-result-img" loading="lazy" decoding="async">
         <div class="top-result-info">
-          <h4 class="top-result-title">${escapeHtml(top.title)}${getPlaylistTickBadgeHtml(top.id)}${getDownloadedBadgeHtml(top.id)}</h4>
+          <h4 class="top-result-title">${escapeHtml(top.title)}${versionBadge}${getPlaylistTickBadgeHtml(top.id)}${getDownloadedBadgeHtml(top.id)}</h4>
           <div class="top-result-meta">
             <span class="top-result-artist">${escapeHtml(top.artist)}</span>
-            <span class="top-result-pill">Song</span>
+            <span class="top-result-pill">Best Match</span>
           </div>
         </div>
       </div>
@@ -7651,7 +7935,7 @@
         } else {
           state.activePlaylistId = null;
           state.activePlaylistTracks = null;
-          playTrack(top, null); // Search result plays ONLY selected song
+          playTrack(top, null);
         }
         return;
       }
@@ -7660,19 +7944,23 @@
       } else {
         state.activePlaylistId = null;
         state.activePlaylistTracks = null;
-        playTrack(top, null); // Search result plays ONLY selected song
+        playTrack(top, null);
       }
     };
 
-    // First 4 tracks in preview list
+    // First 4 Related Songs in top preview list (zero duplicates of Best Match)
     elements.topSongsList.innerHTML = '';
-    const previewSongs = results.slice(0, 4);
-    previewSongs.forEach(track => {
-      const row = createSongRow(track, null);
-      elements.topSongsList.appendChild(row);
-    });
+    const previewRelated = relatedSongs.slice(0, 4);
+    if (previewRelated.length > 0) {
+      previewRelated.forEach(track => {
+        const row = createSongRow(track, null);
+        elements.topSongsList.appendChild(row);
+      });
+    } else {
+      elements.topSongsList.innerHTML = '<div style="color: var(--text-secondary); font-size: 0.9rem; padding: 12px 4px;">No additional related tracks available for this search.</div>';
+    }
 
-    // All results table
+    // Full Related Songs table
     elements.fullSongsTable.innerHTML = '';
     const table = document.createElement('table');
     table.className = 'tracks-table';
@@ -7695,12 +7983,15 @@
     `;
 
     const tbody = table.querySelector('tbody');
-    results.forEach((track, idx) => {
+    relatedSongs.forEach((track, idx) => {
       const tr = createTableRow(track, idx + 1, null, false);
       tbody.appendChild(tr);
     });
 
     elements.fullSongsTable.appendChild(table);
+    if (elements.searchPaginationWrap) {
+      elements.searchPaginationWrap.style.display = meta.hasMore ? 'flex' : 'none';
+    }
     applySearchFilter(state.activeSearchFilter || 'all');
     if (state.currentTrack) {
       highlightPlayingTrackInTables(state.currentTrack.id);
@@ -7808,13 +8099,14 @@
 
     const badgeHtml = getDownloadedBadgeHtml(track.id);
     const tickHtml = getPlaylistTickBadgeHtml(track.id);
+    const reasonHtml = track.relationReason ? `<span class="relation-reason-badge">${escapeHtml(track.relationReason)}</span>` : '';
     const formattedTitle = escapeHtml(track.title);
     const formattedArtist = escapeHtml(track.artist);
 
     row.innerHTML = `
       <img src="${track.image}" alt="${escapeHtml(track.title)}" class="song-thumb" loading="lazy" decoding="async">
       <div class="song-info-col">
-        <div class="song-title-text"><span class="title-text-main" title="${escapeHtml(track.title)}">${formattedTitle}</span>${tickHtml}${badgeHtml}</div>
+        <div class="song-title-text"><span class="title-text-main" title="${escapeHtml(track.title)}">${formattedTitle}</span>${tickHtml}${badgeHtml}${reasonHtml}</div>
         <div class="song-artist-text" title="${escapeHtml(track.artist)}">${formattedArtist}</div>
       </div>
       <div class="song-row-right-actions">
@@ -9473,7 +9765,7 @@
         if (data && data.configured) {
           window.location.href = `/api/auth/google/login${pendingQuery}`;
         } else {
-          showImportError('Google integration is not configured on the server. Please add GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET to the server environment.');
+          showImportError('Google integration is disabled on this server.');
         }
       })
       .catch(() => {
@@ -12682,15 +12974,24 @@
           if (elements.nowPlayingArtist) elements.nowPlayingArtist.textContent = state.currentTrack.artist || '—';
           if (elements.nowPlayingArtistBanner) elements.nowPlayingArtistBanner.src = state.currentTrack.image || '';
           if (elements.nowPlayingArtistName) elements.nowPlayingArtistName.textContent = state.currentTrack.artist || 'MusiSurf Artist';
-          if (elements.nowPlayingMonthlyListeners) {
-            const count = state.currentTrack.playCount ? state.currentTrack.playCount.toLocaleString() : '135,420,100';
-            elements.nowPlayingMonthlyListeners.textContent = `${count} monthly listeners`;
-          }
         }
+        updateAlbumSectionsVisibility();
       }
     };
     if (elements.nowPlayingPanelBtn) elements.nowPlayingPanelBtn.addEventListener('click', toggleNowPlayingPanel);
     if (elements.closeNowPlayingPanelBtn) elements.closeNowPlayingPanelBtn.addEventListener('click', toggleNowPlayingPanel);
+    if (elements.searchRetryBtn) {
+      elements.searchRetryBtn.addEventListener('click', () => {
+        const q = (elements.globalSearchInput?.value || state.lastSearchQuery || '').trim();
+        if (q) performSearch(q, 1, false);
+      });
+    }
+    if (elements.searchLoadMoreBtn) {
+      elements.searchLoadMoreBtn.addEventListener('click', () => {
+        const q = (elements.globalSearchInput?.value || state.lastSearchQuery || '').trim();
+        if (q) performSearch(q, (state.searchPage || 1) + 1, true);
+      });
+    }
     if (elements.nowPlayingHeartBtn) {
       elements.nowPlayingHeartBtn.addEventListener('click', () => {
         if (state.currentTrack) toggleLikeSong(state.currentTrack);

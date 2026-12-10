@@ -30,7 +30,7 @@
   <meta name="apple-mobile-web-app-title" content="MusiSurf">
 
   <!-- Styles -->
-  <link rel="stylesheet" href="/styles.css?v=8.47">
+  <link rel="stylesheet" href="/styles.css?v=8.48">
   <script>
     if ('serviceWorker' in navigator) {
       caches.keys().then(function (names) {
@@ -585,34 +585,49 @@
                 <button type="button" class="search-filter-pill" data-filter="artists">Artists</button>
                 <button type="button" class="search-filter-pill" data-filter="playlists">Playlists</button>
               </div>
-              <!-- Top Result + Songs Table Layout -->
-              <div class="results-top-grid">
-                <!-- Top Result Card -->
-                <div class="top-result-card-container">
-                  <h3 class="results-subheading">Top Result</h3>
+              <!-- Best Match + Related Songs Layout -->
+              <div class="results-top-grid" id="searchResultsTopGrid">
+                <!-- Best Match Card (Single canonical top result) -->
+                <div class="top-result-card-container" id="bestMatchContainer">
+                  <h3 class="results-subheading">Best Match</h3>
                   <div class="top-result-card" id="topResultCard">
                     <!-- Populated by JS -->
                   </div>
                 </div>
 
-                <!-- Songs List preview -->
-                <div class="top-songs-list-container">
-                  <h3 class="results-subheading">Songs</h3>
+                <!-- Related Songs Preview -->
+                <div class="top-songs-list-container" id="relatedSongsPreviewContainer">
+                  <h3 class="results-subheading">Related Songs</h3>
                   <div class="songs-table" id="topSongsList">
                     <!-- Populated by JS -->
                   </div>
                 </div>
               </div>
 
-              <!-- Full Search Results Table -->
-              <div class="all-results-container">
+              <!-- Full Related Songs & Discovery List -->
+              <div class="all-results-container" id="relatedSongsAllContainer">
                 <div class="results-header-row">
-                  <h3 class="results-subheading">Songs (<span id="resultsCount">0</span>)</h3>
+                  <h3 class="results-subheading">Related Songs (<span id="resultsCount">0</span>)</h3>
                 </div>
                 <div class="full-songs-table" id="fullSongsTable">
                   <!-- Populated by JS -->
                 </div>
+                <div class="search-pagination-wrap" id="searchPaginationWrap" style="display: none;">
+                  <button type="button" class="btn-secondary search-load-more-btn" id="searchLoadMoreBtn">Load More Related Songs</button>
+                </div>
               </div>
+            </div>
+
+            <!-- Search Network Error / Retry State -->
+            <div class="search-empty-state" id="searchErrorState" style="display: none;">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
+                <circle cx="12" cy="12" r="10" />
+                <line x1="12" y1="8" x2="12" y2="12" />
+                <line x1="12" y1="16" x2="12.01" y2="16" />
+              </svg>
+              <h3>Unable to reach search service</h3>
+              <p id="searchErrorText">Check your internet connection and try again.</p>
+              <button type="button" class="btn-primary" id="searchRetryBtn" style="margin-top: 14px;">Retry Search</button>
             </div>
 
             <!-- Empty Results State -->
@@ -864,27 +879,18 @@
           </div>
 
           <div class="lyrics-view-container" id="lyricsContainer">
-            <!-- Desktop & Mobile Two-Column Layout (Image 2) -->
-            <div class="lyrics-main-grid">
-              <!-- Left Column: Album Art + Titles -->
-              <div class="lyrics-hero-col">
-                <div class="lyrics-hero-art-wrap">
-                  <img src="" alt="Album Art" id="lyricsAlbumCover" class="lyrics-cover-hero">
-                </div>
-                <div class="lyrics-hero-meta">
-                  <h2 class="lyrics-hero-title" id="lyricsTrackTitle">Self Aware</h2>
-                  <p class="lyrics-hero-artist" id="lyricsTrackArtist">Temper City</p>
-                </div>
-              </div>
-
-              <!-- Right Column: Synchronized Karaoke Scrolling Lyrics -->
-              <div class="lyrics-scroll-body" id="lyricsScrollBody">
-                <div class="lyrics-loading" id="lyricsLoading">
-                  <div class="spinner-ring"></div>
-                  <p id="lyricsLoadingText">Loading real-time synchronized lyrics...</p>
-                </div>
-                <div class="lyrics-lines-container" id="lyricsLinesContainer">
-                  <!-- Lines injected here with data-time for instant seeking -->
+            <!-- Lyrics-Only Glassmorphism Surface (Strictly ONLY Lyrics — no album/metadata clutter) -->
+            <div class="lyrics-main-grid lyrics-only-layout">
+              <div class="lyrics-glass-panel" id="lyricsGlassPanel">
+                <div class="lyrics-scroll-body" id="lyricsScrollBody">
+                  <div class="lyrics-loading" id="lyricsLoading">
+                    <div class="spinner-ring"></div>
+                    <p id="lyricsLoadingText">Loading lyrics...</p>
+                  </div>
+                  <div class="lyrics-lines-container" id="lyricsLinesContainer">
+                    <!-- Lines injected here with data-time for instant seeking -->
+                  </div>
+                  <div class="lyrics-attribution-footer" id="lyricsAttributionFooter" style="display: none;"></div>
                 </div>
               </div>
             </div>
@@ -1208,6 +1214,35 @@
       </div>
     </main>
 
+    <!-- Desktop Separate Now Playing & Album Panel (Completely outside #lyricsView; album visible ONLY when lyrics exist) -->
+    <aside class="now-playing-panel" id="nowPlayingPanel" style="display: none;">
+      <div class="now-playing-header">
+        <span class="now-playing-header-title">Now Playing</span>
+        <button class="now-playing-close-btn" id="closeNowPlayingPanelBtn" type="button" title="Close Panel" aria-label="Close Now Playing Panel">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <line x1="18" y1="6" x2="6" y2="18" />
+            <line x1="6" y1="6" x2="18" y2="18" />
+          </svg>
+        </button>
+      </div>
+      <div class="now-playing-track-hero">
+        <img src="" alt="" id="nowPlayingCover" class="now-playing-hero-img" />
+        <h3 id="nowPlayingTitle" class="now-playing-hero-title"></h3>
+        <p id="nowPlayingArtist" class="now-playing-hero-artist"></p>
+      </div>
+      <!-- Separate Album Section (Strictly hidden unless confirmed lyrics + reliable album metadata exist) -->
+      <section class="track-album-section desktop-album-section" id="desktopAlbumSection" style="display: none;" data-album-visible="false" aria-label="Album Information">
+        <span class="album-section-kicker">ALBUM</span>
+        <div class="album-section-card">
+          <img src="" alt="" id="desktopAlbumArt" class="album-section-art" />
+          <div class="album-section-meta">
+            <h4 class="album-section-title" id="desktopAlbumTitle"></h4>
+            <p class="album-section-artist" id="desktopAlbumArtist"></p>
+            <span class="album-section-sub" id="desktopAlbumSub"></span>
+          </div>
+        </div>
+      </section>
+    </aside>
 
     <!-- Slide-Out Queue Drawer -->
     <aside class="queue-drawer" id="queueDrawer">
@@ -1233,6 +1268,18 @@
           <div class="queue-now-playing-wrap" id="queueNowPlaying">
             <!-- Populated by JS -->
           </div>
+          <!-- Separate Album Section (Strictly displayed ONLY when confirmed lyrics are available for the selected song) -->
+          <section class="track-album-section queue-album-section" id="queueAlbumSection" style="display: none;" data-album-visible="false" aria-label="Album Information">
+            <span class="album-section-kicker">ALBUM</span>
+            <div class="album-section-card">
+              <img src="" alt="" id="queueAlbumArt" class="album-section-art" />
+              <div class="album-section-meta">
+                <div class="album-section-title" id="queueAlbumTitle"></div>
+                <div class="album-section-artist" id="queueAlbumArtist"></div>
+                <div class="album-section-sub" id="queueAlbumSub"></div>
+              </div>
+            </div>
+          </section>
         </div>
 
         <!-- Next In Queue (User-Queued Songs with Reorder Drag & Drop) -->
@@ -1383,6 +1430,14 @@
 
       <!-- Right: Extra Features & Volume -->
       <div class="player-right">
+        <!-- Album / Track Panel Button (Visible when separate Album card is available) -->
+        <button class="player-icon-btn" id="nowPlayingPanelBtn" title="Album Details" aria-label="Album Details" style="display: none;">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="10"/>
+            <circle cx="12" cy="12" r="3"/>
+          </svg>
+        </button>
+
         <!-- Live Lyrics Trigger -->
         <button class="player-icon-btn" id="lyricsBtn" title="Synchronized Lyrics (L)">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -1618,6 +1673,19 @@
           <span>Show lyrics</span>
         </button>
       </div>
+
+      <!-- Separate Mobile Album Section (Strictly displayed ONLY when confirmed lyrics are available for the selected song) -->
+      <section class="track-album-section mob-track-album-section" id="mobTrackAlbumSection" style="display: none;" data-album-visible="false" aria-label="Album Information">
+        <span class="album-section-kicker">ALBUM</span>
+        <div class="album-section-card">
+          <img src="" alt="" id="mobAlbumSectionArt" class="album-section-art" />
+          <div class="album-section-meta">
+            <h4 class="album-section-title" id="mobAlbumSectionTitle"></h4>
+            <p class="album-section-artist" id="mobAlbumSectionArtist"></p>
+            <span class="album-section-sub" id="mobAlbumSectionSub"></span>
+          </div>
+        </div>
+      </section>
     </div>
 
     <!-- Mobile Player 3-Bar Options Bottom Sheet Modal -->
@@ -2725,7 +2793,7 @@
   <!-- Centralized Audio Playback & Native Android ExoPlayer Abstraction -->
   <script src="/src/playback/MusiSurfPlayback.js"></script>
   <!-- Main Application Script -->
-  <script src="/app.js?v=8.47"></script>
+  <script src="/app.js?v=8.48"></script>
 </body>
 
 </html>

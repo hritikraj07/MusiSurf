@@ -3,7 +3,7 @@
  * Network-First Strategy for Instant Updates + Offline Fallback Support
  */
 
-const CACHE_NAME = 'musisurf-v8.47';
+const CACHE_NAME = 'musisurf-v8.48';
 const STATIC_ASSETS = [
   '/',
   '/index.html',
